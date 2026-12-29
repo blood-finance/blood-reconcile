@@ -1,0 +1,631 @@
+namespace blood_reconcile
+
+@derive(Eq, Hash)
+priv struct ExtDupKey {
+    ref_key: str
+    amount_minor: u64
+    direction: Direction
+}
+
+@derive(Eq, Hash)
+priv struct CurrencyDirKey {
+    currency: str
+    direction: Direction
+}
+
+@derive(Copy)
+priv struct BucketTotals {
+    matched_internal: Sum128
+    matched_external: Sum128
+    matched_fees: Sum128
+}
+
+priv fn BucketTotals.zero() -> BucketTotals {
+    BucketTotals {
+        matched_internal: SUM128_ZERO,
+        matched_external: SUM128_ZERO,
+        matched_fees: SUM128_ZERO,
+    }
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn compute_fee_if_within(int_amt: u64, ext_amt: u64, max_fee: u64) -> Option<u64> {
+    if int_amt < ext_amt {
+        return .None
+    }
+    let fee: u64 = int_amt - ext_amt
+    if fee <= max_fee {
+        .Some(fee)
+    } else {
+        .None
+    }
+}
+
+priv fn validate_entry(e: Entry) fails { Error } {
+    if e.id == 0 {
+        fail Error.ZeroId
+    }
+    if e.ref_key.len() == 0 {
+        fail Error.EmptyRefKey
+    }
+    if e.batch_key is .Some(bk) {
+        if bk.len() == 0 {
+            fail Error.EmptyBatchKey
+        }
+    }
+    if e.currency.len() == 0 {
+        fail Error.EmptyCurrency
+    }
+    if e.amount_minor == 0 {
+        fail Error.ZeroAmount
+    }
+}
+
+priv fn build_canonical_order(entries: [Entry], is_internal: bool) -> Vec<u64> fails { Error } {
+    let n: u64 = entries.len()
+    let id_to_idx: Map<u64, u64> = Map.new()
+    let sorted_ids: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let e: Entry = entries[i]
+        validate_entry(e)?
+        if id_to_idx.lookup(e.id).is_some() {
+            if is_internal {
+                fail Error.DuplicateInternalId
+            } else {
+                fail Error.DuplicateExternalId
+            }
+        }
+        id_to_idx.insert(e.id, i)
+        sorted_ids.push(e.id)
+    }
+    sorted_ids.sort()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for r in 0..n {
+        let idx: u64 = id_to_idx.lookup(sorted_ids[r]) ?? 0
+        order.push(idx)
+    }
+    order
+}
+
+priv fn classify_mismatch(ie: Entry, ee: Entry, config: ReconcileConfig) -> BreakKind {
+    if ie.currency != ee.currency {
+        return BreakKind.CurrencyMismatch
+    }
+    if ie.direction != ee.direction {
+        return BreakKind.DirectionMismatch
+    }
+    if abs_diff_u32(ie.value_date, ee.value_date) > config.max_date_lag_days {
+        return BreakKind.DateLagExceeded
+    }
+    BreakKind.AmountMismatch
+}
+
+priv fn get_or_create_bucket(
+    mut idx_map: Map<CurrencyDirKey, u64>,
+    mut buckets: Vec<BucketTotals>,
+    currency: str,
+    direction: Direction,
+) -> u64 {
+    let key: CurrencyDirKey = CurrencyDirKey { currency: currency.clone(), direction }
+    if idx_map.lookup(key) is .Some(bidx) {
+        return bidx
+    }
+    let bidx: u64 = buckets.len()
+    buckets.push(BucketTotals.zero())
+    idx_map.insert(key, bidx)
+    bidx
+}
+
+/// Deterministic, order-independent settlement reconciliation engine.
+///
+/// Execution pipeline (canonicalized by ascending `Entry.id` so any input
+/// permutation produces an identical `ReconcileReport`):
+/// 1. Validates all internal and external entries (rejecting zero IDs, duplicate
+///    IDs, empty `ref_key`/`batch_key`/`currency`, and zero amounts).
+/// 2. Detects duplicate external `(ref_key, amount_minor, direction)` entries
+///    and emits `BreakKind.DuplicateExternal` for higher-ID duplicates.
+/// 3. Pass 1a: 1-to-1 `MatchKind.Exact` matches on `ref_key` honoring currency,
+///    direction, and `max_date_lag_days`.
+/// 4. Pass 1b: 1-to-1 `MatchKind.WithinFeeTolerance` matches on `ref_key`
+///    choosing the smallest valid fee (`internal - external <= max_fee_tolerance_minor`).
+/// 5. Pass 2: Many-to-one `MatchKind.BatchNet` payout matching grouping remaining
+///    internal entries by `batch_key` against a single external entry with
+///    `ref_key == batch_key` (exact or within fee tolerance).
+/// 6. Pass 3: Classifies remaining shared-`ref_key` pairs into `CurrencyMismatch`,
+///    `DirectionMismatch`, `DateLagExceeded`, or `AmountMismatch`.
+/// 7. Pass 4: Emits remaining unmatched entries as `MissingExternal` / `MissingInternal`.
+pub fn reconcile(internal: [Entry], external: [Entry], config: ReconcileConfig) -> ReconcileReport fails { Error } {
+    let int_order: Vec<u64> = build_canonical_order(internal, true)?
+    let ext_order: Vec<u64> = build_canonical_order(external, false)?
+    let int_n: u64 = int_order.len()
+    let ext_n: u64 = ext_order.len()
+
+    let int_used: Vec<bool> = Vec.with_capacity(int_n)
+    for _ in 0..int_n {
+        int_used.push(false)
+    }
+    let ext_used: Vec<bool> = Vec.with_capacity(ext_n)
+    for _ in 0..ext_n {
+        ext_used.push(false)
+    }
+
+    let matches: Vec<MatchRecord> = Vec.new()
+    let breaks: Vec<BreakRecord> = Vec.new()
+    let matched_internal_count: u64 = 0
+    let matched_external_count: u64 = 0
+
+    // Stage 1: Duplicate external (ref_key, amount_minor, direction) detection + active ref_key index.
+    let seen_ext_dup: Map<ExtDupKey, bool> = Map.new()
+    let ext_ref_idx: Map<str, u64> = Map.new()
+    let ext_ref_buckets: Vec<Vec<u64>> = Vec.new()
+
+    for er in 0..ext_n {
+        let ee: Entry = external[ext_order[er]]
+        let dup_key: ExtDupKey = ExtDupKey {
+            ref_key: ee.ref_key.clone(),
+            amount_minor: ee.amount_minor,
+            direction: ee.direction,
+        }
+        if seen_ext_dup.lookup(dup_key).is_some() {
+            ext_used[er] = true
+            breaks.push(BreakRecord {
+                kind: BreakKind.DuplicateExternal,
+                internal_id: .None,
+                external_id: .Some(ee.id),
+                ref_key: ee.ref_key.clone(),
+                currency: ee.currency.clone(),
+                internal_amount_minor: 0,
+                external_amount_minor: ee.amount_minor,
+            })
+        } else {
+            seen_ext_dup.insert(dup_key, true)
+            if ext_ref_idx.lookup(ee.ref_key) is .Some(bidx) {
+                ext_ref_buckets[bidx].push(er)
+            } else {
+                let bidx: u64 = ext_ref_buckets.len()
+                let bucket: Vec<u64> = Vec.new()
+                bucket.push(er)
+                ext_ref_buckets.push(bucket)
+                ext_ref_idx.insert(ee.ref_key.clone(), bidx)
+            }
+        }
+    }
+
+    // Pass 1a: 1-to-1 Exact matching on ref_key.
+    for ir in 0..int_n {
+        let ie: Entry = internal[int_order[ir]]
+        if ext_ref_idx.lookup(ie.ref_key) is .Some(bidx) {
+            let cands: Vec<u64> = ext_ref_buckets[bidx]
+            let found_er: Option<u64> = .None
+            for ci in 0..cands.len() {
+                let er: u64 = cands[ci]
+                if !ext_used[er] {
+                    let ee: Entry = external[ext_order[er]]
+                    if ie.currency == ee.currency
+                        && ie.direction == ee.direction
+                        && abs_diff_u32(ie.value_date, ee.value_date) <= config.max_date_lag_days
+                        && ie.amount_minor == ee.amount_minor
+                    {
+                        found_er = .Some(er)
+                        break
+                    }
+                }
+            }
+            if found_er is .Some(er) {
+                let ee: Entry = external[ext_order[er]]
+                int_used[ir] = true
+                ext_used[er] = true
+                let ids: Vec<u64> = Vec.with_capacity(1)
+                ids.push(ie.id)
+                matches.push(MatchRecord {
+                    internal_ids: ids,
+                    external_id: ee.id,
+                    ref_key: ie.ref_key.clone(),
+                    currency: ie.currency.clone(),
+                    direction: ie.direction,
+                    internal_amount_minor: ie.amount_minor,
+                    external_amount_minor: ee.amount_minor,
+                    kind: MatchKind.Exact,
+                })
+                matched_internal_count += 1
+                matched_external_count += 1
+            }
+        }
+    }
+
+    // Pass 1b: 1-to-1 WithinFeeTolerance matching on ref_key (smallest fee wins, tie-break lowest external.id).
+    for ir in 0..int_n {
+        if int_used[ir] {
+            continue
+        }
+        let ie: Entry = internal[int_order[ir]]
+        if ext_ref_idx.lookup(ie.ref_key) is .Some(bidx) {
+            let cands: Vec<u64> = ext_ref_buckets[bidx]
+            let best_er: Option<u64> = .None
+            let best_fee: u64 = 0
+            for ci in 0..cands.len() {
+                let er: u64 = cands[ci]
+                if !ext_used[er] {
+                    let ee: Entry = external[ext_order[er]]
+                    if ie.currency == ee.currency
+                        && ie.direction == ee.direction
+                        && abs_diff_u32(ie.value_date, ee.value_date) <= config.max_date_lag_days
+                    {
+                        if compute_fee_if_within(ie.amount_minor, ee.amount_minor, config.max_fee_tolerance_minor) is .Some(fee) {
+                            let take: bool = match best_er {
+                                .None => true
+                                .Some(_) => fee < best_fee
+                            }
+                            if take {
+                                best_er = .Some(er)
+                                best_fee = fee
+                            }
+                        }
+                    }
+                }
+            }
+            if best_er is .Some(er) {
+                let ee: Entry = external[ext_order[er]]
+                int_used[ir] = true
+                ext_used[er] = true
+                let ids: Vec<u64> = Vec.with_capacity(1)
+                ids.push(ie.id)
+                matches.push(MatchRecord {
+                    internal_ids: ids,
+                    external_id: ee.id,
+                    ref_key: ie.ref_key.clone(),
+                    currency: ie.currency.clone(),
+                    direction: ie.direction,
+                    internal_amount_minor: ie.amount_minor,
+                    external_amount_minor: ee.amount_minor,
+                    kind: MatchKind.WithinFeeTolerance { fee_minor: best_fee },
+                })
+                matched_internal_count += 1
+                matched_external_count += 1
+            }
+        }
+    }
+
+    // Pass 2: Many-to-one batch payout matching on batch_key == external.ref_key.
+    let batch_idx_map: Map<str, u64> = Map.new()
+    let batch_keys: Vec<str> = Vec.new()
+    let batch_groups: Vec<Vec<u64>> = Vec.new()
+
+    for ir in 0..int_n {
+        if !int_used[ir] {
+            let ie: Entry = internal[int_order[ir]]
+            if ie.batch_key is .Some(bk) {
+                if batch_idx_map.lookup(bk) is .Some(bidx) {
+                    batch_groups[bidx].push(ir)
+                } else {
+                    let bidx: u64 = batch_groups.len()
+                    let grp: Vec<u64> = Vec.new()
+                    grp.push(ir)
+                    batch_groups.push(grp)
+                    batch_keys.push(bk.clone())
+                    batch_idx_map.insert(bk.clone(), bidx)
+                }
+            }
+        }
+    }
+
+    for bi in 0..batch_groups.len() {
+        let bk: str = batch_keys[bi]
+        if ext_ref_idx.lookup(bk) is .Some(eb_idx) {
+            let grp: Vec<u64> = batch_groups[bi]
+            // Validate batch internal homogeneity (same currency & direction) and sum amounts safely.
+            let first_ie: Entry = internal[int_order[grp[0]]]
+            let batch_currency: str = first_ie.currency.clone()
+            let batch_direction: Direction = first_ie.direction
+            let uniform: bool = true
+            let sum_internal: u64 = 0
+            for gi in 0..grp.len() {
+                let item: Entry = internal[int_order[grp[gi]]]
+                if item.currency != batch_currency || item.direction != batch_direction {
+                    uniform = false
+                    break
+                }
+                sum_internal = sum_internal.checked_add(item.amount_minor) catch { _ => fail Error.Overflow }
+            }
+            if !uniform {
+                continue
+            }
+
+            let cands: Vec<u64> = ext_ref_buckets[eb_idx]
+            let best_er: Option<u64> = .None
+            let best_fee: u64 = 0
+            for ci in 0..cands.len() {
+                let er: u64 = cands[ci]
+                if !ext_used[er] {
+                    let ee: Entry = external[ext_order[er]]
+                    if ee.currency == batch_currency && ee.direction == batch_direction {
+                        if compute_fee_if_within(sum_internal, ee.amount_minor, config.max_fee_tolerance_minor) is .Some(fee) {
+                            let dates_ok: bool = for gi in 0..grp.len() {
+                                let item: Entry = internal[int_order[grp[gi]]]
+                                if abs_diff_u32(item.value_date, ee.value_date) > config.max_date_lag_days {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if dates_ok {
+                                let take: bool = match best_er {
+                                    .None => true
+                                    .Some(_) => fee < best_fee
+                                }
+                                if take {
+                                    best_er = .Some(er)
+                                    best_fee = fee
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if best_er is .Some(er) {
+                let ee: Entry = external[ext_order[er]]
+                ext_used[er] = true
+                let ids: Vec<u64> = Vec.with_capacity(grp.len())
+                for gi in 0..grp.len() {
+                    let ir: u64 = grp[gi]
+                    int_used[ir] = true
+                    ids.push(internal[int_order[ir]].id)
+                }
+                matches.push(MatchRecord {
+                    internal_ids: ids,
+                    external_id: ee.id,
+                    ref_key: bk.clone(),
+                    currency: batch_currency,
+                    direction: batch_direction,
+                    internal_amount_minor: sum_internal,
+                    external_amount_minor: ee.amount_minor,
+                    kind: MatchKind.BatchNet { fee_minor: best_fee },
+                })
+                matched_internal_count += grp.len()
+                matched_external_count += 1
+            }
+        }
+    }
+
+    // Pass 3: Classify remaining paired shared-ref_key mismatches.
+    for ir in 0..int_n {
+        if int_used[ir] {
+            continue
+        }
+        let ie: Entry = internal[int_order[ir]]
+        if ext_ref_idx.lookup(ie.ref_key) is .Some(bidx) {
+            let cands: Vec<u64> = ext_ref_buckets[bidx]
+            let found_er: Option<u64> = .None
+            for ci in 0..cands.len() {
+                let er: u64 = cands[ci]
+                if !ext_used[er] {
+                    found_er = .Some(er)
+                    break
+                }
+            }
+            if found_er is .Some(er) {
+                let ee: Entry = external[ext_order[er]]
+                int_used[ir] = true
+                ext_used[er] = true
+                let kind: BreakKind = classify_mismatch(ie, ee, config)
+                breaks.push(BreakRecord {
+                    kind,
+                    internal_id: .Some(ie.id),
+                    external_id: .Some(ee.id),
+                    ref_key: ie.ref_key.clone(),
+                    currency: ie.currency.clone(),
+                    internal_amount_minor: ie.amount_minor,
+                    external_amount_minor: ee.amount_minor,
+                })
+            }
+        }
+    }
+
+    // Pass 4: Remaining unmatched entries as MissingExternal and MissingInternal.
+    for ir in 0..int_n {
+        if !int_used[ir] {
+            let ie: Entry = internal[int_order[ir]]
+            breaks.push(BreakRecord {
+                kind: BreakKind.MissingExternal,
+                internal_id: .Some(ie.id),
+                external_id: .None,
+                ref_key: ie.ref_key.clone(),
+                currency: ie.currency.clone(),
+                internal_amount_minor: ie.amount_minor,
+                external_amount_minor: 0,
+            })
+        }
+    }
+
+    for er in 0..ext_n {
+        if !ext_used[er] {
+            let ee: Entry = external[ext_order[er]]
+            breaks.push(BreakRecord {
+                kind: BreakKind.MissingInternal,
+                internal_id: .None,
+                external_id: .Some(ee.id),
+                ref_key: ee.ref_key.clone(),
+                currency: ee.currency.clone(),
+                internal_amount_minor: 0,
+                external_amount_minor: ee.amount_minor,
+            })
+        }
+    }
+
+    let break_count: u64 = breaks.len()
+    ReconcileReport {
+        matches,
+        breaks,
+        matched_internal_count,
+        matched_external_count,
+        break_count,
+    }
+}
+
+/// Verifies complete accounting conservation of a `ReconcileReport` against its inputs:
+/// - Every internal and external input entry is accounted for **exactly once**
+///   (zero dropped entries, zero double-matching, zero fabricated IDs).
+/// - Every `MatchRecord` agrees with its source entries on currency, direction,
+///   amounts, and `internal_amount_minor == external_amount_minor + fee_minor`.
+/// - Every `BreakRecord` has valid ID shape for its `BreakKind` and matches input amounts.
+/// - Exact 128-bit integer sum conservation per `(currency, direction)`:
+///   `matched_internal == matched_external + total_fees`.
+pub fn verify_report_conservation(
+    internal: [Entry],
+    external: [Entry],
+    report: ReconcileReport,
+) fails { Error } {
+    let int_map: Map<u64, u64> = Map.new()
+    let ext_map: Map<u64, u64> = Map.new()
+
+    for i in 0..internal.len() {
+        let e: Entry = internal[i]
+        validate_entry(e)?
+        if int_map.lookup(e.id).is_some() {
+            fail Error.DuplicateInternalId
+        }
+        int_map.insert(e.id, i)
+    }
+
+    for i in 0..external.len() {
+        let e: Entry = external[i]
+        validate_entry(e)?
+        if ext_map.lookup(e.id).is_some() {
+            fail Error.DuplicateExternalId
+        }
+        ext_map.insert(e.id, i)
+    }
+
+    if report.break_count != report.breaks.len() {
+        fail Error.ConservationViolation
+    }
+
+    let bucket_idx_map: Map<CurrencyDirKey, u64> = Map.new()
+    let buckets: Vec<BucketTotals> = Vec.new()
+    let seen_int: Map<u64, bool> = Map.new()
+    let seen_ext: Map<u64, bool> = Map.new()
+    let count_matched_int: u64 = 0
+    let count_matched_ext: u64 = 0
+
+    for mi in 0..report.matches.len() {
+        let m: MatchRecord = report.matches[mi]
+        let eidx: u64 = ext_map.lookup(m.external_id) ?? fail Error.ConservationViolation
+        if seen_ext.lookup(m.external_id).is_some() {
+            fail Error.ConservationViolation
+        }
+        seen_ext.insert(m.external_id, true)
+        count_matched_ext += 1
+
+        let ee: Entry = external[eidx]
+        if ee.amount_minor != m.external_amount_minor
+            || ee.currency != m.currency
+            || ee.direction != m.direction
+        {
+            fail Error.ConservationViolation
+        }
+
+        let bidx: u64 = get_or_create_bucket(mut bucket_idx_map, mut buckets, m.currency, m.direction)
+        let rec_int_sum: u64 = 0
+        for ii in 0..m.internal_ids.len() {
+            let iid: u64 = m.internal_ids[ii]
+            let iidx: u64 = int_map.lookup(iid) ?? fail Error.ConservationViolation
+            if seen_int.lookup(iid).is_some() {
+                fail Error.ConservationViolation
+            }
+            seen_int.insert(iid, true)
+            count_matched_int += 1
+
+            let ie: Entry = internal[iidx]
+            if ie.currency != m.currency || ie.direction != m.direction {
+                fail Error.ConservationViolation
+            }
+            rec_int_sum = rec_int_sum.checked_add(ie.amount_minor) catch { _ => fail Error.ConservationViolation }
+            buckets[bidx].matched_internal = Sum128.add_u64(buckets[bidx].matched_internal, ie.amount_minor)?
+        }
+
+        if rec_int_sum != m.internal_amount_minor {
+            fail Error.ConservationViolation
+        }
+        let fee: u64 = m.kind.fee_minor()
+        let expected_int: u64 = m.external_amount_minor.checked_add(fee) catch { _ => fail Error.ConservationViolation }
+        if expected_int != m.internal_amount_minor {
+            fail Error.ConservationViolation
+        }
+
+        buckets[bidx].matched_external = Sum128.add_u64(buckets[bidx].matched_external, ee.amount_minor)?
+        buckets[bidx].matched_fees = Sum128.add_u64(buckets[bidx].matched_fees, fee)?
+    }
+
+    if count_matched_int != report.matched_internal_count || count_matched_ext != report.matched_external_count {
+        fail Error.ConservationViolation
+    }
+
+    for bi in 0..report.breaks.len() {
+        let br: BreakRecord = report.breaks[bi]
+        let expect_int: bool = match br.kind {
+            .MissingExternal => true
+            .MissingInternal => false
+            .DuplicateExternal => false
+            .AmountMismatch => true
+            .CurrencyMismatch => true
+            .DirectionMismatch => true
+            .DateLagExceeded => true
+        }
+        let expect_ext: bool = match br.kind {
+            .MissingExternal => false
+            .MissingInternal => true
+            .DuplicateExternal => true
+            .AmountMismatch => true
+            .CurrencyMismatch => true
+            .DirectionMismatch => true
+            .DateLagExceeded => true
+        }
+        if br.internal_id.is_some() != expect_int || br.external_id.is_some() != expect_ext {
+            fail Error.ConservationViolation
+        }
+
+        if br.internal_id is .Some(iid) {
+            let iidx: u64 = int_map.lookup(iid) ?? fail Error.ConservationViolation
+            if seen_int.lookup(iid).is_some() {
+                fail Error.ConservationViolation
+            }
+            seen_int.insert(iid, true)
+            let ie: Entry = internal[iidx]
+            if ie.amount_minor != br.internal_amount_minor {
+                fail Error.ConservationViolation
+            }
+        } else if br.internal_amount_minor != 0 {
+            fail Error.ConservationViolation
+        }
+
+        if br.external_id is .Some(eid) {
+            let eidx: u64 = ext_map.lookup(eid) ?? fail Error.ConservationViolation
+            if seen_ext.lookup(eid).is_some() {
+                fail Error.ConservationViolation
+            }
+            seen_ext.insert(eid, true)
+            let ee: Entry = external[eidx]
+            if ee.amount_minor != br.external_amount_minor {
+                fail Error.ConservationViolation
+            }
+        } else if br.external_amount_minor != 0 {
+            fail Error.ConservationViolation
+        }
+    }
+
+    if seen_int.len() != int_map.len() || seen_ext.len() != ext_map.len() {
+        fail Error.ConservationViolation
+    }
+
+    for i in 0..buckets.len() {
+        let b: BucketTotals = buckets[i]
+        let rhs_match: Sum128 = Sum128.add(b.matched_external, b.matched_fees)?
+        if b.matched_internal != rhs_match {
+            fail Error.ConservationViolation
+        }
+    }
+}

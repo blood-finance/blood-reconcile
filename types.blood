@@ -1,0 +1,162 @@
+namespace blood_reconcile
+
+/// Settlement flow direction of a ledger or statement entry.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Direction {
+    Debit
+    Credit
+}
+
+/// A single internal ledger or external settlement statement entry.
+///
+/// `amount_minor` is expressed in exact unsigned integer minor units (e.g. cents)
+/// with zero floating-point representation. `value_date` is an integer day counter
+/// (such as Unix epoch day) so date lag comparisons are exact unsigned differences.
+@derive(Eq, Show)
+pub struct Entry {
+    pub id: u64
+    pub ref_key: str
+    pub batch_key: Option<str>
+    pub currency: str
+    pub amount_minor: u64
+    pub direction: Direction
+    pub value_date: u32
+}
+
+/// Matching tolerances for deterministic settlement reconciliation.
+@derive(Copy, Eq, Show)
+pub struct ReconcileConfig {
+    /// Maximum allowed positive fee deduction (`internal_amount - external_amount`)
+    /// in minor units for both 1-to-1 and many-to-one batch matches.
+    pub max_fee_tolerance_minor: u64
+    /// Maximum allowed absolute difference in `value_date` days.
+    pub max_date_lag_days: u32
+}
+
+/// Strict configuration requiring exact amounts and exact value dates.
+pub fn ReconcileConfig.strict() -> ReconcileConfig {
+    ReconcileConfig {
+        max_fee_tolerance_minor: 0,
+        max_date_lag_days: 0,
+    }
+}
+
+/// Classification of a reconciled match.
+@derive(Copy, Eq, Show)
+pub enum MatchKind {
+    /// 1-to-1 exact amount match on `ref_key`.
+    Exact
+    /// 1-to-1 match on `ref_key` where `0 < internal - external <= max_fee_tolerance_minor`.
+    WithinFeeTolerance { fee_minor: u64 }
+    /// Many-to-one batch payout match on `batch_key == external.ref_key`
+    /// where `0 <= sum(internal) - external <= max_fee_tolerance_minor`.
+    BatchNet { fee_minor: u64 }
+}
+
+/// Returns the fee deduction in minor units represented by this match kind.
+pub fn MatchKind.fee_minor(k: MatchKind) -> u64 {
+    match k {
+        .Exact => 0
+        .WithinFeeTolerance { fee_minor } => fee_minor
+        .BatchNet { fee_minor } => fee_minor
+    }
+}
+
+/// A reconciled link between one or more internal entries and one external entry.
+@derive(Eq, Show)
+pub struct MatchRecord {
+    /// Matched internal entry IDs in canonical ascending order.
+    pub internal_ids: Vec<u64>
+    /// Matched external entry ID.
+    pub external_id: u64
+    /// Matched reference key (`ref_key` for 1-to-1, `batch_key` for batch payouts).
+    pub ref_key: str
+    pub currency: str
+    pub direction: Direction
+    /// Sum of matched internal amounts in minor units.
+    pub internal_amount_minor: u64
+    /// Matched external amount in minor units.
+    pub external_amount_minor: u64
+    pub kind: MatchKind
+}
+
+/// Reason an entry (or paired entries sharing a `ref_key`) failed reconciliation.
+@derive(Copy, Eq, Show)
+pub enum BreakKind {
+    /// Internal entry had no matching external entry.
+    MissingExternal
+    /// External entry had no matching internal entry.
+    MissingInternal
+    /// Paired `ref_key` entries failed exact or fee-tolerance amount rules.
+    AmountMismatch
+    /// Paired `ref_key` entries disagreed on currency.
+    CurrencyMismatch
+    /// Paired `ref_key` entries disagreed on debit/credit direction.
+    DirectionMismatch
+    /// Paired `ref_key` entries exceeded `max_date_lag_days`.
+    DateLagExceeded
+    /// External statement contained a duplicate `(ref_key, amount_minor, direction)` tuple.
+    DuplicateExternal
+}
+
+/// An unreconciled break emitted deterministically by `reconcile`.
+@derive(Eq, Show)
+pub struct BreakRecord {
+    pub kind: BreakKind
+    pub internal_id: Option<u64>
+    pub external_id: Option<u64>
+    pub ref_key: str
+    pub currency: str
+    pub internal_amount_minor: u64
+    pub external_amount_minor: u64
+}
+
+/// Deterministic output of a settlement reconciliation run.
+@derive(Eq, Show)
+pub struct ReconcileReport {
+    pub matches: Vec<MatchRecord>
+    pub breaks: Vec<BreakRecord>
+    pub matched_internal_count: u64
+    pub matched_external_count: u64
+    pub break_count: u64
+}
+
+/// Exact 128-bit unsigned integer sum used for overflow-free conservation checks.
+@derive(Copy, Eq, Show)
+pub struct Sum128 {
+    pub hi: u64
+    pub lo: u64
+}
+
+pub const SUM128_ZERO: Sum128 = Sum128 { hi: 0, lo: 0 }
+
+/// Adds a `u64` value to a `Sum128` accumulator, failing on 128-bit overflow.
+pub fn Sum128.add_u64(s: Sum128, v: u64) -> Sum128 fails { Error } {
+    let lo: u64 = s.lo.wrapping_add(v)
+    let carry: u64 = if lo < s.lo { 1 } else { 0 }
+    let hi: u64 = s.hi.checked_add(carry) catch { _ => fail Error.Overflow }
+    Sum128 { hi, lo }
+}
+
+/// Adds two `Sum128` accumulators, failing on 128-bit overflow.
+pub fn Sum128.add(a: Sum128, b: Sum128) -> Sum128 fails { Error } {
+    let lo: u64 = a.lo.wrapping_add(b.lo)
+    let carry: u64 = if lo < a.lo { 1 } else { 0 }
+    let hi_mid: u64 = a.hi.checked_add(b.hi) catch { _ => fail Error.Overflow }
+    let hi: u64 = hi_mid.checked_add(carry) catch { _ => fail Error.Overflow }
+    Sum128 { hi, lo }
+}
+
+/// Recoverable input validation, arithmetic, and conservation errors.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    ZeroId
+    DuplicateInternalId
+    DuplicateExternalId
+    EmptyRefKey
+    EmptyBatchKey
+    EmptyCurrency
+    ZeroAmount
+    Overflow
+    ConservationViolation
+}
