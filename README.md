@@ -2,13 +2,13 @@
 
 **A pure, deterministic, order-independent, zero-capability (`caps: []`) settlement reconciliation engine with 128-bit conservation verification written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended as an authoritative production financial-controls engine without independent verification.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended as an authoritative production financial-controls engine without independent verification.
 
 Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations** — keeping every minor-unit amount, fee deduction, date-lag comparison, batch payout sum, and 128-bit conservation check in exact unsigned integer arithmetic.
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |

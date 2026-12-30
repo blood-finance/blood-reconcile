@@ -1,6 +1,6 @@
 # Security Policy (`blood-reconcile`)
 
-> **Pre-Alpha / Unaudited:** `blood-reconcile` is experimental, built on pre-alpha `anomalyco/blood` (`v0.0.26`), and has not undergone an independent security or financial-controls audit. Do **not** deploy as an authoritative production settlement control without independent verification.
+> **Pre-Alpha / Unaudited:** `blood-reconcile` is experimental, built on pre-alpha `anomalyco/blood` (`v0.0.28`), and has not undergone an independent security or financial-controls audit. Do **not** deploy as an authoritative production settlement control without independent verification.
 
 ## Security Scope
 
