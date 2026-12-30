@@ -11,10 +11,10 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · zero floats |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 12/12 VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,387 cases, 88 corpus, **1,241 edges** observed) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **94.25%** (82/87 viable killed, 5 survived, **0 unviable**, 0 timeouts) |
-| **Native `-O3` Speed** | `bench_reconcile_100_exact_and_fee`: **10,873 ns/iter** (200 entries) · `bench_reconcile_batch_payouts`: **6,211.6 ns/iter** (20 batches / 100 internal entries) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,426 cases, 86 corpus, **1,305 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **95.61%** (109/114 viable killed, 5 survived, **0 unviable**, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_reconcile_100_exact_and_fee`: **10,666 ns/iter** (200 entries) · `bench_reconcile_batch_payouts`: **6,009.2 ns/iter** (20 batches / 100 internal entries) |
 
 ## Features (`v0.1.0`)
 
@@ -22,7 +22,7 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
   - Rejects zero IDs (`ZeroId`), duplicate internal or external IDs (`DuplicateInternalId` / `DuplicateExternalId`), empty `ref_key` / `batch_key` / `currency` (`EmptyRefKey` / `EmptyBatchKey` / `EmptyCurrency`), and zero amounts (`ZeroAmount`).
   - Canonicalizes both internal and external inputs by ascending `Entry.id` before matching so **any permutation of input slices produces a bit-for-bit identical `ReconcileReport`**.
 - **Duplicate external statement detection (`BreakKind.DuplicateExternal`):**
-  - Detects duplicate external `(ref_key, amount_minor, direction)` entries deterministically, retaining the lowest-ID external entry as active and emitting `DuplicateExternal` breaks for higher-ID duplicates.
+  - Detects duplicate external `(ref_key, currency, amount_minor, direction)` entries deterministically, retaining the lowest-ID external entry as active and emitting `DuplicateExternal` breaks for higher-ID duplicates.
 - **Multi-pass deterministic reconciliation pipeline (`reconcile`):**
   - **Pass 1a (`MatchKind.Exact`):** 1-to-1 exact matching on `ref_key` enforcing currency equality, direction equality, and `abs_diff(value_date) <= max_date_lag_days`.
   - **Pass 1b (`MatchKind.WithinFeeTolerance`):** 1-to-1 matching on `ref_key` where `0 < internal - external <= max_fee_tolerance_minor` (choosing the smallest valid fee; external amounts strictly above internal are never accepted as negative fees).
@@ -30,7 +30,7 @@ The package declares **`caps: []`** in `package.blood`, uses **zero production `
   - **Pass 3 (Mismatch classification):** Pairs remaining shared-`ref_key` entries and classifies breaks in strict precedence: `CurrencyMismatch` → `DirectionMismatch` → `DateLagExceeded` → `AmountMismatch`.
   - **Pass 4 (Unmatched breaks):** Emits remaining unmatched entries deterministically as `MissingExternal` and `MissingInternal`.
 - **128-bit conservation verifier (`verify_report_conservation`):**
-  - Proves exact-once bijection of every internal and external input entry (zero dropped entries, zero double-matching, zero fabricated IDs), per-record currency/direction/amount/fee consistency, valid `BreakKind` ID presence shapes, and overflow-free 128-bit `Sum128` conservation per `(currency, direction)` (`matched_internal == matched_external + total_fees`).
+  - Proves exact-once bijection of every internal and external input entry (zero dropped entries, zero double-matching, zero fabricated IDs), per-record `ref_key` / `batch_key`, `MatchKind` cardinality and fee invariants, currency, direction, and amount consistency, valid `BreakKind` ID presence shapes and source-entry cross-checks (`ref_key`, currency, direction, value-date, and amount), and overflow-free 128-bit `Sum128` conservation per `(currency, direction)` (`matched_internal == matched_external + total_fees`).
 
 ## Install
 
@@ -120,8 +120,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_reconcile.bench_reconcile_100_exact_and_fee` | **10,873 ns/iter** | 11,041 ns/iter | 2.2 MiB | 100 internal vs. 100 external entries (60 exact + 35 fee-tolerance + 5 `AmountMismatch` breaks) |
-| `blood_reconcile.bench_reconcile_batch_payouts` | **6,211.6 ns/iter** | 6,338.4 ns/iter | 1.9 MiB | 20 many-to-one batch payouts (100 internal entries grouped 5-per-batch against 20 external net payout lines) |
+| `blood_reconcile.bench_reconcile_100_exact_and_fee` | **10,666 ns/iter** | 10,781 ns/iter | 2.2 MiB | 100 internal vs. 100 external entries (60 exact + 35 fee-tolerance + 5 `AmountMismatch` breaks) |
+| `blood_reconcile.bench_reconcile_batch_payouts` | **6,009.2 ns/iter** | 6,170.8 ns/iter | 1.9 MiB | 20 many-to-one batch payouts (100 internal entries grouped 5-per-batch against 20 external net payout lines) |
 
 ## Contributing & Security
 

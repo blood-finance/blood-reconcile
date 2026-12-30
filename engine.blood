@@ -3,6 +3,7 @@ namespace blood_reconcile
 @derive(Eq, Hash)
 priv struct ExtDupKey {
     ref_key: str
+    currency: str
     amount_minor: u64
     direction: Direction
 }
@@ -125,7 +126,7 @@ priv fn get_or_create_bucket(
 /// permutation produces an identical `ReconcileReport`):
 /// 1. Validates all internal and external entries (rejecting zero IDs, duplicate
 ///    IDs, empty `ref_key`/`batch_key`/`currency`, and zero amounts).
-/// 2. Detects duplicate external `(ref_key, amount_minor, direction)` entries
+/// 2. Detects duplicate external `(ref_key, currency, amount_minor, direction)` entries
 ///    and emits `BreakKind.DuplicateExternal` for higher-ID duplicates.
 /// 3. Pass 1a: 1-to-1 `MatchKind.Exact` matches on `ref_key` honoring currency,
 ///    direction, and `max_date_lag_days`.
@@ -157,7 +158,7 @@ pub fn reconcile(internal: [Entry], external: [Entry], config: ReconcileConfig) 
     let matched_internal_count: u64 = 0
     let matched_external_count: u64 = 0
 
-    // Stage 1: Duplicate external (ref_key, amount_minor, direction) detection + active ref_key index.
+    // Stage 1: Duplicate external (ref_key, currency, amount_minor, direction) detection + active ref_key index.
     let seen_ext_dup: Map<ExtDupKey, bool> = Map.new()
     let ext_ref_idx: Map<str, u64> = Map.new()
     let ext_ref_buckets: Vec<Vec<u64>> = Vec.new()
@@ -166,6 +167,7 @@ pub fn reconcile(internal: [Entry], external: [Entry], config: ReconcileConfig) 
         let ee: Entry = external[ext_order[er]]
         let dup_key: ExtDupKey = ExtDupKey {
             ref_key: ee.ref_key.clone(),
+            currency: ee.currency.clone(),
             amount_minor: ee.amount_minor,
             direction: ee.direction,
         }
@@ -469,9 +471,12 @@ pub fn reconcile(internal: [Entry], external: [Entry], config: ReconcileConfig) 
 /// Verifies complete accounting conservation of a `ReconcileReport` against its inputs:
 /// - Every internal and external input entry is accounted for **exactly once**
 ///   (zero dropped entries, zero double-matching, zero fabricated IDs).
-/// - Every `MatchRecord` agrees with its source entries on currency, direction,
-///   amounts, and `internal_amount_minor == external_amount_minor + fee_minor`.
-/// - Every `BreakRecord` has valid ID shape for its `BreakKind` and matches input amounts.
+/// - Every `MatchRecord` agrees with its source entries on `ref_key` / `batch_key`,
+///   `MatchKind` cardinality and fee invariants, currency, direction, amounts, and
+///   `internal_amount_minor == external_amount_minor + fee_minor`.
+/// - Every `BreakRecord` has valid ID shape for its `BreakKind` and agrees with its
+///   referenced source entries on `ref_key`, currency, direction/value-date/amount
+///   mismatch invariants, and input amounts.
 /// - Exact 128-bit integer sum conservation per `(currency, direction)`:
 ///   `matched_internal == matched_external + total_fees`.
 pub fn verify_report_conservation(
@@ -522,9 +527,19 @@ pub fn verify_report_conservation(
 
         let ee: Entry = external[eidx]
         if ee.amount_minor != m.external_amount_minor
+            || ee.ref_key != m.ref_key
             || ee.currency != m.currency
             || ee.direction != m.direction
         {
+            fail Error.ConservationViolation
+        }
+
+        let kind_shape_ok: bool = match m.kind {
+            .Exact => m.internal_ids.len() == 1
+            .WithinFeeTolerance { fee_minor } => m.internal_ids.len() == 1 && fee_minor > 0
+            .BatchNet { fee_minor: _ } => true
+        }
+        if !kind_shape_ok {
             fail Error.ConservationViolation
         }
 
@@ -540,7 +555,15 @@ pub fn verify_report_conservation(
             count_matched_int += 1
 
             let ie: Entry = internal[iidx]
-            if ie.currency != m.currency || ie.direction != m.direction {
+            let key_ok: bool = match m.kind {
+                .Exact => ie.ref_key == m.ref_key
+                .WithinFeeTolerance { fee_minor: _ } => ie.ref_key == m.ref_key
+                .BatchNet { fee_minor: _ } => match ie.batch_key {
+                    .Some(bk) => bk == m.ref_key
+                    .None => false
+                }
+            }
+            if !key_ok || ie.currency != m.currency || ie.direction != m.direction {
                 fail Error.ConservationViolation
             }
             rec_int_sum = rec_int_sum.checked_add(ie.amount_minor) catch { _ => fail Error.ConservationViolation }
@@ -588,6 +611,7 @@ pub fn verify_report_conservation(
             fail Error.ConservationViolation
         }
 
+        let int_idx: Option<u64> = .None
         if br.internal_id is .Some(iid) {
             let iidx: u64 = int_map.lookup(iid) ?? fail Error.ConservationViolation
             if seen_int.lookup(iid).is_some() {
@@ -595,13 +619,18 @@ pub fn verify_report_conservation(
             }
             seen_int.insert(iid, true)
             let ie: Entry = internal[iidx]
-            if ie.amount_minor != br.internal_amount_minor {
+            if ie.amount_minor != br.internal_amount_minor
+                || ie.ref_key != br.ref_key
+                || ie.currency != br.currency
+            {
                 fail Error.ConservationViolation
             }
+            int_idx = .Some(iidx)
         } else if br.internal_amount_minor != 0 {
             fail Error.ConservationViolation
         }
 
+        let ext_idx: Option<u64> = .None
         if br.external_id is .Some(eid) {
             let eidx: u64 = ext_map.lookup(eid) ?? fail Error.ConservationViolation
             if seen_ext.lookup(eid).is_some() {
@@ -609,11 +638,36 @@ pub fn verify_report_conservation(
             }
             seen_ext.insert(eid, true)
             let ee: Entry = external[eidx]
-            if ee.amount_minor != br.external_amount_minor {
+            let ext_ccy_ok: bool = if br.kind == BreakKind.CurrencyMismatch {
+                ee.currency != br.currency
+            } else {
+                ee.currency == br.currency
+            }
+            if ee.amount_minor != br.external_amount_minor
+                || ee.ref_key != br.ref_key
+                || !ext_ccy_ok
+            {
                 fail Error.ConservationViolation
             }
+            ext_idx = .Some(eidx)
         } else if br.external_amount_minor != 0 {
             fail Error.ConservationViolation
+        }
+
+        if int_idx is .Some(iidx) {
+            if ext_idx is .Some(eidx) {
+                let ie: Entry = internal[iidx]
+                let ee: Entry = external[eidx]
+                let pair_ok: bool = match br.kind {
+                    .DirectionMismatch => ie.direction != ee.direction
+                    .DateLagExceeded => ie.direction == ee.direction && ie.value_date != ee.value_date
+                    .AmountMismatch => ie.direction == ee.direction && ie.amount_minor != ee.amount_minor
+                    _ => true
+                }
+                if !pair_ok {
+                    fail Error.ConservationViolation
+                }
+            }
         }
     }
 

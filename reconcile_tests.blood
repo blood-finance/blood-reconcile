@@ -637,10 +637,10 @@ test "verify_report_conservation isolates every single bijection, currency/direc
     let base: ReconcileReport = reconcile(internal, external, cfg)?
     verify_report_conservation(internal, external, base)?
 
-    // A. Duplicate external_id in matches (every other ID, currency, direction, amount, and count valid!)
+    // A. Duplicate external_id in matches (every other ID, ref_key, currency, direction, amount, and count valid!)
     let int_a_dup: [Entry; 2] = [
         make_entry(1, "A1", .None, "USD", 1_000, Direction.Credit, 20_000u32),
-        make_entry(2, "A2", .None, "USD", 1_000, Direction.Credit, 20_000u32),
+        make_entry(2, "A1", .None, "USD", 1_000, Direction.Credit, 20_000u32),
     ]
     let ext_a_dup: [Entry; 1] = [
         make_entry(10, "A1", .None, "USD", 1_000, Direction.Credit, 20_000u32),
@@ -660,7 +660,7 @@ test "verify_report_conservation isolates every single bijection, currency/direc
             MatchRecord {
                 internal_ids: [2],
                 external_id: 10,
-                ref_key: "A2",
+                ref_key: "A1",
                 currency: "USD",
                 direction: Direction.Credit,
                 internal_amount_minor: 1_000,
@@ -675,13 +675,44 @@ test "verify_report_conservation isolates every single bijection, currency/direc
     }
     assert (try verify_report_conservation(int_a_dup, ext_a_dup, dup_ext_match)) == .Err(Error.ConservationViolation)
 
-    // B. Duplicate internal_id in matches (every other ID still present, counts adjusted)
-    let dup_int_match: ReconcileReport = base.clone()
-    dup_int_match.matches[0].internal_ids.push(2)
-    dup_int_match.matches[0].internal_amount_minor = 3_000
-    dup_int_match.matches[0].kind = MatchKind.BatchNet { fee_minor: 2_020 }
-    dup_int_match.matched_internal_count += 1
-    assert (try verify_report_conservation(internal, external, dup_int_match)) == .Err(Error.ConservationViolation)
+    // B. Duplicate internal_id in matches (every other ID, batch_key, currency, direction, amount, and count valid!)
+    let int_b_dup: [Entry; 2] = [
+        make_entry(1, "B1-1", .Some("B1"), "USD", 1_000, Direction.Credit, 20_000u32),
+        make_entry(2, "B1-2", .Some("B1"), "USD", 2_000, Direction.Credit, 20_000u32),
+    ]
+    let ext_b_dup: [Entry; 2] = [
+        make_entry(10, "B1", .None, "USD", 3_000, Direction.Credit, 20_000u32),
+        make_entry(20, "B1", .None, "USD", 2_000, Direction.Credit, 20_000u32),
+    ]
+    let dup_int_match: ReconcileReport = ReconcileReport {
+        matches: [
+            MatchRecord {
+                internal_ids: [1, 2],
+                external_id: 10,
+                ref_key: "B1",
+                currency: "USD",
+                direction: Direction.Credit,
+                internal_amount_minor: 3_000,
+                external_amount_minor: 3_000,
+                kind: MatchKind.BatchNet { fee_minor: 0 },
+            },
+            MatchRecord {
+                internal_ids: [2],
+                external_id: 20,
+                ref_key: "B1",
+                currency: "USD",
+                direction: Direction.Credit,
+                internal_amount_minor: 2_000,
+                external_amount_minor: 2_000,
+                kind: MatchKind.BatchNet { fee_minor: 0 },
+            },
+        ],
+        breaks: [],
+        matched_internal_count: 3,
+        matched_external_count: 2,
+        break_count: 0,
+    }
+    assert (try verify_report_conservation(int_b_dup, ext_b_dup, dup_int_match)) == .Err(Error.ConservationViolation)
 
     // C. Duplicate internal_id in breaks (all other IDs still present, break_count adjusted)
     let dup_int_brk: ReconcileReport = base.clone()
@@ -830,43 +861,266 @@ test "verify_report_conservation isolates every single bijection, currency/direc
     comp_fee.matches[1].kind = MatchKind.WithinFeeTolerance { fee_minor: 30 } // was 20 (+10)
     assert (try verify_report_conservation(internal, external, comp_fee)) == .Err(Error.ConservationViolation)
 
-    // M. BreakRecord shape violation where every ID & amount is otherwise valid (kills #67 and #70!)
+    // M. BreakRecord shape violation where every ID, ref_key, currency & amount is otherwise valid!
+    let int_m: [Entry; 1] = [make_entry(3, "ONLY-M", .None, "EUR", 500, Direction.Credit, 20_000u32)]
+    let ext_m: [Entry; 1] = [make_entry(30, "ONLY-M", .None, "EUR", 500, Direction.Credit, 20_000u32)]
     let bad_shape: ReconcileReport = ReconcileReport {
-        matches: base.matches.clone(),
+        matches: [],
         breaks: [
             BreakRecord {
                 kind: BreakKind.MissingExternal,
                 internal_id: .Some(3),
                 external_id: .Some(30), // MissingExternal must NOT have external_id!
-                ref_key: "ONLY-I",
+                ref_key: "ONLY-M",
                 currency: "EUR",
                 internal_amount_minor: 500,
                 external_amount_minor: 500,
             },
-            BreakRecord {
-                kind: BreakKind.MissingExternal,
-                internal_id: .Some(4),
-                external_id: .None,
-                ref_key: "DEB-I",
+        ],
+        matched_internal_count: 0,
+        matched_external_count: 0,
+        break_count: 1,
+    }
+    assert (try verify_report_conservation(int_m, ext_m, bad_shape)) == .Err(Error.ConservationViolation)
+}
+
+// =============================================================================
+// 6b. Multi-Currency ExtDupKey & Hardened Conservation Cross-Check Regressions
+// =============================================================================
+
+test "multi-currency external entries sharing ref_key, amount, and direction do not collide as duplicates" {
+    let cfg: ReconcileConfig = ReconcileConfig.strict()
+    let internal: [Entry; 2] = [
+        make_entry(1, "R", .None, "USD", 100, Direction.Credit, 20_000u32),
+        make_entry(2, "R", .None, "EUR", 100, Direction.Credit, 20_000u32),
+    ]
+    let external: [Entry; 2] = [
+        make_entry(10, "R", .None, "USD", 100, Direction.Credit, 20_000u32),
+        make_entry(20, "R", .None, "EUR", 100, Direction.Credit, 20_000u32),
+    ]
+
+    let report: ReconcileReport = reconcile(internal, external, cfg)?
+    verify_report_conservation(internal, external, report)?
+
+    assert report.matches.len() == 2
+    assert report.breaks.is_empty()
+    assert report.break_count == 0
+    assert report.matched_internal_count == 2
+    assert report.matched_external_count == 2
+    assert count_break_kind(report, BreakKind.DuplicateExternal) == 0
+    assert count_break_kind(report, BreakKind.MissingExternal) == 0
+
+    assert report.matches[0].internal_ids == [1]
+    assert report.matches[0].external_id == 10
+    assert report.matches[0].currency == "USD"
+    assert report.matches[0].kind == MatchKind.Exact
+
+    assert report.matches[1].internal_ids == [2]
+    assert report.matches[1].external_id == 20
+    assert report.matches[1].currency == "EUR"
+    assert report.matches[1].kind == MatchKind.Exact
+}
+
+test "verify_report_conservation rejects swapped external_ids, match-kind/key forgery, and relabeled break currencies" {
+    let cfg: ReconcileConfig = ReconcileConfig { max_fee_tolerance_minor: 50, max_date_lag_days: 1u32 }
+
+    // 1. Regression: two equal-value matches swapping external_ids across different references -> MUST FAIL!
+    let swap_int: [Entry; 2] = [
+        make_entry(1, "REF-A", .None, "USD", 1_000, Direction.Credit, 20_000u32),
+        make_entry(2, "REF-B", .None, "USD", 1_000, Direction.Credit, 20_000u32),
+    ]
+    let swap_ext: [Entry; 2] = [
+        make_entry(10, "REF-A", .None, "USD", 1_000, Direction.Credit, 20_000u32),
+        make_entry(20, "REF-B", .None, "USD", 1_000, Direction.Credit, 20_000u32),
+    ]
+    let swap_base: ReconcileReport = reconcile(swap_int, swap_ext, cfg)?
+    verify_report_conservation(swap_int, swap_ext, swap_base)?
+
+    // 1a. Swap external_id only (ee.ref_key != m.ref_key catches it)
+    let swapped_ext_ids: ReconcileReport = swap_base.clone()
+    swapped_ext_ids.matches[0].external_id = 20
+    swapped_ext_ids.matches[1].external_id = 10
+    assert (try verify_report_conservation(swap_int, swap_ext, swapped_ext_ids)) == .Err(Error.ConservationViolation)
+
+    // 1b. Swap external_id AND rewrite m.ref_key to match ee (ie.ref_key != m.ref_key for Exact catches it!)
+    let swapped_with_ref: ReconcileReport = swapped_ext_ids.clone()
+    swapped_with_ref.matches[0].ref_key = "REF-B"
+    swapped_with_ref.matches[1].ref_key = "REF-A"
+    assert (try verify_report_conservation(swap_int, swap_ext, swapped_with_ref)) == .Err(Error.ConservationViolation)
+
+    // 1c. Same for WithinFeeTolerance: ee.ref_key == m.ref_key but ie.ref_key != m.ref_key!
+    let wft_int: [Entry; 1] = [make_entry(1, "REF-A", .None, "USD", 1_000, Direction.Credit, 20_000u32)]
+    let wft_ext: [Entry; 1] = [make_entry(10, "REF-B", .None, "USD", 980, Direction.Credit, 20_000u32)]
+    let wft_bad_ie_ref: ReconcileReport = ReconcileReport {
+        matches: [
+            MatchRecord {
+                internal_ids: [1],
+                external_id: 10,
+                ref_key: "REF-B",
                 currency: "USD",
-                internal_amount_minor: 500,
-                external_amount_minor: 0,
-            },
-            BreakRecord {
-                kind: BreakKind.MissingInternal,
-                internal_id: .None,
-                external_id: .Some(40),
-                ref_key: "DEB-E",
-                currency: "USD",
-                internal_amount_minor: 0,
-                external_amount_minor: 500,
+                direction: Direction.Credit,
+                internal_amount_minor: 1_000,
+                external_amount_minor: 980,
+                kind: MatchKind.WithinFeeTolerance { fee_minor: 20 },
             },
         ],
-        matched_internal_count: base.matched_internal_count,
-        matched_external_count: base.matched_external_count,
-        break_count: 3,
+        breaks: [],
+        matched_internal_count: 1,
+        matched_external_count: 1,
+        break_count: 0,
     }
-    assert (try verify_report_conservation(internal, external, bad_shape)) == .Err(Error.ConservationViolation)
+    assert (try verify_report_conservation(wft_int, wft_ext, wft_bad_ie_ref)) == .Err(Error.ConservationViolation)
+
+    // 2. MatchKind cardinality & fee invariants:
+    // 2a. Exact with 2 internal_ids (even with matching ref_key, currency, direction, exact sum) -> MUST FAIL!
+    let exact2_int: [Entry; 2] = [
+        make_entry(1, "EX2", .None, "USD", 400, Direction.Credit, 20_000u32),
+        make_entry(2, "EX2", .None, "USD", 600, Direction.Credit, 20_000u32),
+    ]
+    let exact2_ext: [Entry; 1] = [make_entry(10, "EX2", .None, "USD", 1_000, Direction.Credit, 20_000u32)]
+    let bad_exact_card: ReconcileReport = ReconcileReport {
+        matches: [
+            MatchRecord {
+                internal_ids: [1, 2],
+                external_id: 10,
+                ref_key: "EX2",
+                currency: "USD",
+                direction: Direction.Credit,
+                internal_amount_minor: 1_000,
+                external_amount_minor: 1_000,
+                kind: MatchKind.Exact,
+            },
+        ],
+        breaks: [],
+        matched_internal_count: 2,
+        matched_external_count: 1,
+        break_count: 0,
+    }
+    assert (try verify_report_conservation(exact2_int, exact2_ext, bad_exact_card)) == .Err(Error.ConservationViolation)
+
+    // 2b. WithinFeeTolerance with 2 internal_ids -> MUST FAIL!
+    let wft2_ext: [Entry; 1] = [make_entry(10, "EX2", .None, "USD", 990, Direction.Credit, 20_000u32)]
+    let bad_wft_card: ReconcileReport = ReconcileReport {
+        matches: [
+            MatchRecord {
+                internal_ids: [1, 2],
+                external_id: 10,
+                ref_key: "EX2",
+                currency: "USD",
+                direction: Direction.Credit,
+                internal_amount_minor: 1_000,
+                external_amount_minor: 990,
+                kind: MatchKind.WithinFeeTolerance { fee_minor: 10 },
+            },
+        ],
+        breaks: [],
+        matched_internal_count: 2,
+        matched_external_count: 1,
+        break_count: 0,
+    }
+    assert (try verify_report_conservation(exact2_int, wft2_ext, bad_wft_card)) == .Err(Error.ConservationViolation)
+
+    // 2c. WithinFeeTolerance with fee_minor == 0 -> MUST FAIL!
+    let bad_wft_zero_fee: ReconcileReport = swap_base.clone()
+    bad_wft_zero_fee.matches[0].kind = MatchKind.WithinFeeTolerance { fee_minor: 0 }
+    assert (try verify_report_conservation(swap_int, swap_ext, bad_wft_zero_fee)) == .Err(Error.ConservationViolation)
+
+    // 2d. BatchNet where internal entry has wrong batch_key or .None batch_key -> MUST FAIL!
+    let bn_int_wrong_bk: [Entry; 1] = [make_entry(1, "CH-1", .Some("PO-OTHER"), "USD", 1_000, Direction.Credit, 20_000u32)]
+    let bn_int_none_bk: [Entry; 1] = [make_entry(1, "CH-1", .None, "USD", 1_000, Direction.Credit, 20_000u32)]
+    let bn_ext: [Entry; 1] = [make_entry(10, "PO-1", .None, "USD", 1_000, Direction.Credit, 20_000u32)]
+    let bn_rep: ReconcileReport = ReconcileReport {
+        matches: [
+            MatchRecord {
+                internal_ids: [1],
+                external_id: 10,
+                ref_key: "PO-1",
+                currency: "USD",
+                direction: Direction.Credit,
+                internal_amount_minor: 1_000,
+                external_amount_minor: 1_000,
+                kind: MatchKind.BatchNet { fee_minor: 0 },
+            },
+        ],
+        breaks: [],
+        matched_internal_count: 1,
+        matched_external_count: 1,
+        break_count: 0,
+    }
+    assert (try verify_report_conservation(bn_int_wrong_bk, bn_ext, bn_rep)) == .Err(Error.ConservationViolation)
+    assert (try verify_report_conservation(bn_int_none_bk, bn_ext, bn_rep)) == .Err(Error.ConservationViolation)
+
+    // 3. Regression: unmatched JPY 1_000_000 break relabeled as USD -> MUST FAIL (both internal & external)!
+    let jpy_int: [Entry; 1] = [make_entry(1, "JPY-I", .None, "JPY", 1_000_000, Direction.Credit, 20_000u32)]
+    let jpy_ext: [Entry; 1] = [make_entry(10, "JPY-E", .None, "JPY", 1_000_000, Direction.Credit, 20_000u32)]
+    let jpy_rep: ReconcileReport = reconcile(jpy_int, jpy_ext, cfg)?
+    verify_report_conservation(jpy_int, jpy_ext, jpy_rep)?
+
+    let relabel_int_ccy: ReconcileReport = jpy_rep.clone()
+    relabel_int_ccy.breaks[0].currency = "USD"
+    assert (try verify_report_conservation(jpy_int, jpy_ext, relabel_int_ccy)) == .Err(Error.ConservationViolation)
+
+    let relabel_ext_ccy: ReconcileReport = jpy_rep.clone()
+    relabel_ext_ccy.breaks[1].currency = "USD"
+    assert (try verify_report_conservation(jpy_int, jpy_ext, relabel_ext_ccy)) == .Err(Error.ConservationViolation)
+
+    // 3b. Tampered break ref_key (internal & external) -> MUST FAIL!
+    let bad_brk_int_ref: ReconcileReport = jpy_rep.clone()
+    bad_brk_int_ref.breaks[0].ref_key = "WRONG"
+    assert (try verify_report_conservation(jpy_int, jpy_ext, bad_brk_int_ref)) == .Err(Error.ConservationViolation)
+
+    let bad_brk_ext_ref: ReconcileReport = jpy_rep.clone()
+    bad_brk_ext_ref.breaks[1].ref_key = "WRONG"
+    assert (try verify_report_conservation(jpy_int, jpy_ext, bad_brk_ext_ref)) == .Err(Error.ConservationViolation)
+
+    // 4. Paired break semantic invariants (CurrencyMismatch, DirectionMismatch, DateLagExceeded, AmountMismatch):
+    let p_same_int: [Entry; 1] = [make_entry(1, "P1", .None, "USD", 1_000, Direction.Credit, 20_000u32)]
+    let p_same_ext: [Entry; 1] = [make_entry(10, "P1", .None, "USD", 1_000, Direction.Credit, 20_000u32)]
+
+    // 4a. CurrencyMismatch with identical currencies -> MUST FAIL!
+    let bad_ccy_mm: ReconcileReport = ReconcileReport {
+        matches: [],
+        breaks: [
+            BreakRecord {
+                kind: BreakKind.CurrencyMismatch,
+                internal_id: .Some(1),
+                external_id: .Some(10),
+                ref_key: "P1",
+                currency: "USD",
+                internal_amount_minor: 1_000,
+                external_amount_minor: 1_000,
+            },
+        ],
+        matched_internal_count: 0,
+        matched_external_count: 0,
+        break_count: 1,
+    }
+    assert (try verify_report_conservation(p_same_int, p_same_ext, bad_ccy_mm)) == .Err(Error.ConservationViolation)
+
+    // 4b. DirectionMismatch with identical directions -> MUST FAIL!
+    let bad_dir_mm: ReconcileReport = bad_ccy_mm.clone()
+    bad_dir_mm.breaks[0].kind = BreakKind.DirectionMismatch
+    assert (try verify_report_conservation(p_same_int, p_same_ext, bad_dir_mm)) == .Err(Error.ConservationViolation)
+
+    // 4c. DateLagExceeded with identical value_date -> MUST FAIL!
+    let bad_date_same: ReconcileReport = bad_ccy_mm.clone()
+    bad_date_same.breaks[0].kind = BreakKind.DateLagExceeded
+    assert (try verify_report_conservation(p_same_int, p_same_ext, bad_date_same)) == .Err(Error.ConservationViolation)
+
+    // 4d. DateLagExceeded with mismatched directions (even with different value_date) -> MUST FAIL!
+    let p_diff_dir_date_ext: [Entry; 1] = [make_entry(10, "P1", .None, "USD", 1_000, Direction.Debit, 20_005u32)]
+    assert (try verify_report_conservation(p_same_int, p_diff_dir_date_ext, bad_date_same)) == .Err(Error.ConservationViolation)
+
+    // 4e. AmountMismatch with identical amounts -> MUST FAIL!
+    let bad_amt_same: ReconcileReport = bad_ccy_mm.clone()
+    bad_amt_same.breaks[0].kind = BreakKind.AmountMismatch
+    assert (try verify_report_conservation(p_same_int, p_same_ext, bad_amt_same)) == .Err(Error.ConservationViolation)
+
+    // 4f. AmountMismatch with mismatched directions (even with different amounts) -> MUST FAIL!
+    let p_diff_dir_amt_ext: [Entry; 1] = [make_entry(10, "P1", .None, "USD", 900, Direction.Debit, 20_000u32)]
+    let bad_amt_dir: ReconcileReport = bad_amt_same.clone()
+    bad_amt_dir.breaks[0].external_amount_minor = 900
+    assert (try verify_report_conservation(p_same_int, p_diff_dir_amt_ext, bad_amt_dir)) == .Err(Error.ConservationViolation)
 }
 
 // =============================================================================

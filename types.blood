@@ -95,7 +95,7 @@ pub enum BreakKind {
     DirectionMismatch
     /// Paired `ref_key` entries exceeded `max_date_lag_days`.
     DateLagExceeded
-    /// External statement contained a duplicate `(ref_key, amount_minor, direction)` tuple.
+    /// External statement contained a duplicate `(ref_key, currency, amount_minor, direction)` tuple.
     DuplicateExternal
 }
 
