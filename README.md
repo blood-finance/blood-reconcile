@@ -1,10 +1,10 @@
 # `blood-reconcile`
 
+**A pure, deterministic, order-independent, zero-capability (`caps: []`) settlement reconciliation engine with 128-bit conservation verification written in [Blood](https://github.com/anomalyco/blood).**
+
 > **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended as an authoritative production financial-controls engine without independent verification.
 
-**`blood-reconcile`** is a pure, deterministic, order-independent, zero-capability (`caps: []`) settlement reconciliation engine written in [Blood](https://github.com/anomalyco/blood).
-
-The package declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations** — keeping every minor-unit amount, fee deduction, date-lag comparison, batch payout sum, and 128-bit conservation proof in exact unsigned integer arithmetic.
+Declares **`caps: []`** in `package.blood`, uses **zero production `needs { ... }` host services**, and performs **zero floating-point operations** — keeping every minor-unit amount, fee deduction, date-lag comparison, batch payout sum, and 128-bit conservation check in exact unsigned integer arithmetic.
 
 ## Verification & Performance Scorecard
 
@@ -102,6 +102,8 @@ pub fn run_reconcile() -> blood_reconcile.ReconcileReport fails { blood_reconcil
     report
 }
 ```
+
+> Star `blood-reconcile` to keep permutation-invariant settlement matching, batch payout netting, and 128-bit conservation checks handy.
 
 ## Verification & Benchmarks
 
