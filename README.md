@@ -59,6 +59,25 @@
 blood pkg add github:blood-finance/blood-reconcile@v0.1.0 --name blood_reconcile
 ```
 
+Or pin directly in `package.blood` with zero ambient capabilities:
+
+```blood
+deps: [
+    Dep {
+        name: "blood_reconcile"
+        source: .Git {
+            url: "https://github.com/blood-finance/blood-reconcile"
+            tag: "v0.1.0"
+        }
+        caps: []
+    }
+]
+```
+
+```sh
+blood pkg lock && blood map blood_reconcile
+```
+
 ## Quick Example
 
 ```blood
@@ -148,7 +167,7 @@ blood bench --samples 10 --min-ms 150
 
 ## Contributing & Security
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+See [AGENTS.md](AGENTS.md) (for coding agents & fast repo orientation), [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md).
 
 ## License
 
